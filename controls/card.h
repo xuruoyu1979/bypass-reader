@@ -28,5 +28,6 @@ struct card_ops {
 };
 
 struct card_ops *ram_card_create(unsigned long size_mb, int readonly);
+struct card_ops *usb_card_create(int readonly);
 
 #endif /* VUSD_CARD_H */

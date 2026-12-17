@@ -17,7 +17,12 @@ USB 传输（libusb、厂商自定义 0xFF 接口、读卡器 CMD 映射）在�
 ├── controls/
 │   ├── card.h            卡后端接口（struct card_ops）
 │   ├── card_ram.c        RAM 后备存储（0.1 用）
+│   ├── card_usb.c        0xFF 设备后端（libusb，0.2）
+│   ├── vusb_proto.h      USB 协议结构（与固件共用）
+│   ├── Makefile          编译 vusdd（-lusb-1.0）
 │   └── vusdd.c           用户态守护进程：FETCH → card->io → COPY → COMPLETE
+├── docs/
+│   └── protocol.md       USB 自定义协议 v1（固件照此实现）
 ├── test/
 │   ├── verify.c          O_DIRECT 写读往返校验
 │   └── ...
@@ -125,3 +130,16 @@ lsblk                                    # 期望：没有对应 /dev/sdX
 - `VUSD_IOC_COPY` / 内核模块都不用改
 
 依赖：`libusb-1.0`（开发包 `libusb-1.0-0-dev`，本机尚未安装）。
+
+## 0.2 USB 后端（可控设备端，如 Cardputer ADV）
+
+`vusdd --card usb --create 0 --writable` 会走 `controls/card_usb.c`：
+libusb 按 VID/PID 打开设备（默认 0x303a:0x8000，可用 `VUSD_USB_VID` /
+`VUSD_USB_PID` 覆盖），claim 接口 0（`bInterfaceClass = 0xFF`），从描述符
+里发现 bulk IN/OUT 端点，按 `docs/protocol.md` 的 v1 协议发
+GET_INFO / READ_SECTORS / WRITE_SECTORS / FLUSH。
+
+- 设备端需要自己写固件（Cardputer ADV / ESP32-S3），暴露 0xFF 接口 + 一对
+  bulk 端点，协议照 `docs/protocol.md` 实现即可；固件不在本仓库。
+- 测试：`test/verify`（O_DIRECT 写读 4K 比对）。
+- 依赖 `libusb-1.0-0-dev`（`apt install libusb-1.0-0-dev`）。

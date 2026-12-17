@@ -38,16 +38,18 @@ static void on_signal(int sig)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s [--create N] [--writable] [--size-mb N] [--dev DEVNODE]\n"
+            "usage: %s [--card ram|usb] [--create N] [--writable] [--size-mb N] [--dev DEVNODE]\n"
+            "  --card NAME   card backend: ram (default) or usb (bypass-reader firmware)\n"
             "  --create N    create card slot N in the RAM store (default: none)\n"
             "  --writable    make the created slot writable (default: read-only)\n"
-            "  --size-mb N   size of the created slot, MiB (default 16)\n",
+            "  --size-mb N   size of the created slot, MiB (default 16; ram only)\n",
             prog);
 }
 
 int main(int argc, char **argv)
 {
     const char *devnode = "/dev/vusd";
+    const char *card_name = "ram";
     int create_slot = -1;
     int writable = 0;
     unsigned long size_mb = 16;
@@ -60,6 +62,8 @@ int main(int argc, char **argv)
             writable = 1;
         } else if (!strcmp(argv[i], "--size-mb") && i + 1 < argc) {
             size_mb = strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--card") && i + 1 < argc) {
+            card_name = argv[++i];
         } else if (!strcmp(argv[i], "--dev") && i + 1 < argc) {
             devnode = argv[++i];
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -97,9 +101,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "invalid slot %d\n", create_slot);
             return 2;
         }
-        card = ram_card_create(size_mb, !writable);
+        if (!strcmp(card_name, "usb"))
+            card = usb_card_create(!writable);
+        else
+            card = ram_card_create(size_mb, !writable);
         if (!card) {
-            perror("ram_card_create");
+            fprintf(stderr, "card backend '%s' create failed\n", card_name);
             return 1;
         }
         {
