@@ -77,13 +77,45 @@ bulk OUT 里由主机连续发出。
 - `nr_sectors > 128`：主机侧在 `card_usb_io` 中拆成多个 ≤128 扇区的请求
   （`vusd` 内核模块允许一次最多 255 扇区；`card_usb` 负责拆包）。
 
-## 性能参考（Cardputer ADV / ESP32-S3）
+## 性能参考
 
-- USB 全速 bulk 上限 ~1.216 MB/s（理论）；设备端实测约 0.75–1.15 MB/s
-- microSD SPI 20MHz：读 ~1.8 MB/s、写 ~1.0–1.4 MB/s
-- microSD SD 1-bit 40MHz：读 ~4.85 MB/s、写 ~2.2–2.6 MB/s（同引脚可切）
-- 因此 SD 侧 1-bit 就足够喂满 USB；瓶颈是 USB 全速，不是卡。
-- 固件需要 1-bit SD 时，先确保卡从未被 SPI 模式初始化过（否则断电重插）。
+### Cardputer ADV（ESP32-S3，USB 全速）
+
+| 环节 | 上限/实测 |
+|---|---|
+| USB-OTG 全速 bulk（理论） | 1.216 MB/s |
+| USB-OTG 全速 bulk（实测，队列≥2） | 0.75–1.15 MB/s |
+| microSD SPI 20 MHz | 读 ~1.8 MB/s；写 ~1.0–1.4 MB/s（SPI 40 MHz 会失败） |
+| microSD SD 1-bit 40 MHz | 读 ~4.85 MB/s；写 ~2.2–2.6 MB/s |
+| microSD SD 1-bit 80 MHz（超频，实验） | 读 ~9.4 MB/s |
+
+- Cardputer ADV 只引出 SD 的 SPI 引脚（CLK 40 / CMD 14 / DAT0 39 / DAT3 12），
+  DAT1/DAT2 没接，**做不了 4-bit SD 模式**；同一组引脚可以切到 1-bit SD。
+- 整机端到端速度由 USB 全速决定：**≈0.7–1.1 MB/s**（读、写同量级）。
+  固件用 SPI 20 MHz 已经能喂满 USB；1-bit 40 MHz 留余量，但提升不了总速。
+- 1-bit SD 前要保证卡之前没被 SPI 模式初始化过（否则断电重插）。
+- 小文件额外受命令往返延迟影响（一次 16B 请求 + 12B 回复 ≈ 数百 µs–1 ms）。
+
+### ESP32-S31（如果要更高的速度）
+
+S31 的数据手册/ESP-IDF 6.1 显示：
+
+| 项 | ESP32-S31 |
+|---|---|
+| USB | **USB 2.0 High-Speed OTG（480 Mbps）**，设备模式实测应用层 ~159 Mbps（~19.9 MB/s） |
+| SD/MMC 主机 | **SDHOST**，两个 slot 各 4-bit；slot0（GPIO20–25）支持 **UHS-I**：SDR104(200 MHz)/SDR50(100 MHz)/DDR50(50 MHz) |
+| 其他 | 双核 RISC-V 320 MHz、内置 8/16/32 MB PSRAM、千兆以太网 MAC |
+
+也就是说换 S31 后，USB 侧的 ~1.2 MB/s 天花板抬到 ~20 MB/s，SD 侧 4-bit
+UHS-I 也不再是 1-bit 的 5 MB/s 级别——瓶颈会变成卡本身的速度
+（普通 UHS-I 卡读 40–90 MB/s、写 10–30 MB/s）。
+
+限制：
+- S31 的 SDHOST 走 SD 引脚（slot0 GPIO20–25 / slot1 GPIO35–40），不是所有开发板
+  都引出了 4-bit；**用 S31 造板子时需要把 4-bit + UHS 的 SD 引脚引出来**。
+- 需要主机侧也有 USB 2.0 HS（现代 PC 的 USB 2.0/3.x 口都支持）。
+- 协议 v1 不用改；S31 固件同样实现 0xFF 接口 + bulk（`wMaxPacketSize=512`）。
+  主机 `card_usb.c` 只要把 bulk 传输块大小调大（一次最多 128 扇区已够）。
 
 ## 文件系统：块设备层面无关
 
