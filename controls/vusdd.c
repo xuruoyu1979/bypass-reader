@@ -1,11 +1,17 @@
 /*
  * vusdd - userspace daemon for the vusd virtual SD card block devices.
  *
- * Milestone 0.1: no USB yet.  The daemon owns the card contents in a
- * RAM backing store (one per slot) and serves block requests through
- * /dev/vusd (VUSD_IOC_FETCH / VUSD_IOC_COPY / VUSD_IOC_COMPLETE).
- * The USB transport (libusb, vendor-specific 0xff interface) will
- * replace the store.
+ * The daemon owns one card backend per slot and serves block requests on
+ * /dev/vusd:
+ *   VUSD_IOC_FETCH    -> get one pending request
+ *   card->io(...)     -> the backend reads/writes the card (RAM now, USB
+ *                        card reader once the transport is plugged in)
+ *   VUSD_IOC_COPY     -> data between the kernel bounce buffer and a user
+ *                        buffer: READ = user->kernel, WRITE = kernel->user
+ *   VUSD_IOC_COMPLETE -> kernel ends the request
+ *
+ * Milestone 0.1 uses controls/card_ram.c (RAM store).  A USB backend plugs
+ * in behind the same struct card_ops.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,17 +24,9 @@
 #include <sys/ioctl.h>
 
 #include "../kmod/uapi/vusd_uapi.h"
+#include "card.h"
 
-#define SECTOR 512
-
-struct slot_state {
-    uint8_t *backing;
-    uint64_t capacity;      /* sectors */
-    int present;
-    int readonly;
-};
-
-static struct slot_state slots[VUSD_MAX_DISKS];
+static struct card_ops *slot_cards[VUSD_MAX_DISKS];
 static volatile sig_atomic_t stop_flag;
 
 static void on_signal(int sig)
@@ -93,37 +91,45 @@ int main(int argc, char **argv)
 
     if (create_slot >= 0) {
         struct vusd_attach a;
-        struct slot_state *st;
+        struct card_ops *card;
 
         if (create_slot >= VUSD_MAX_DISKS) {
             fprintf(stderr, "invalid slot %d\n", create_slot);
             return 2;
         }
-        st = &slots[create_slot];
-        st->capacity = size_mb * 1024 * 1024 / SECTOR;
-        st->backing = calloc(1, (size_t)st->capacity * SECTOR);
-        if (!st->backing) {
-            perror("calloc backing");
+        card = ram_card_create(size_mb, !writable);
+        if (!card) {
+            perror("ram_card_create");
             return 1;
         }
-        st->present = 1;
-        st->readonly = !writable;
-
+        {
+            uint64_t cap_sectors = 0;
+            if (card->capacity(card->ctx, &cap_sectors) < 0) {
+                card->destroy(card->ctx);
+                return 1;
+            }
+            a.capacity = cap_sectors;
+        }
+        slot_cards[create_slot] = card;
         a.slot = create_slot;
-        a.readonly = st->readonly;
-        a.capacity = st->capacity;
+        a.readonly = !writable;
         if (ioctl(fd, VUSD_IOC_ATTACH, &a) < 0) {
             perror("VUSD_IOC_ATTACH");
+            card->destroy(card->ctx);
+            slot_cards[create_slot] = NULL;
             return 1;
         }
-        fprintf(stderr, "attached /dev/vusd%d: %lu MiB, %s\n", create_slot,
-                size_mb, st->readonly ? "read-only" : "writable");
+        fprintf(stderr, "attached /dev/vusd%d: %llu MiB, %s, card=%s\n", create_slot,
+                (unsigned long long)a.capacity * 512 / (1024 * 1024),
+                writable ? "writable" : "read-only", card->name);
     }
 
     while (!stop_flag) {
         struct vusd_fetch f;
         struct vusd_complete c;
-        struct slot_state *st;
+        struct card_ops *card;
+        uint8_t *ubuf;
+        struct vusd_copy cp;
         size_t bytes;
         int rc = 0;
 
@@ -134,43 +140,34 @@ int main(int argc, char **argv)
             perror("VUSD_IOC_FETCH");
             break;
         }
-        st = &slots[f.slot];
-        bytes = (size_t)f.nr_sectors * SECTOR;
-
-        if (!st->present || !st->backing || f.sector + f.nr_sectors > st->capacity)
+        if (f.slot >= VUSD_MAX_DISKS || !(card = slot_cards[f.slot])) {
             rc = -EINVAL;
-        else if (f.op == VUSD_OP_WRITE && st->readonly)
-            rc = -EROFS;
-
-        if (rc == 0) {
-            /*
-             * The kernel bounce buffer is kernel memory; the daemon hands
-             * over a user buffer and VUSD_IOC_COPY does the copy.
-             *   READ : fill ubuf from the card, kernel copies ubuf -> bio
-             *   WRITE: kernel copies bio -> ubuf, then the card gets ubuf
-             */
-            uint8_t *ubuf = calloc(1, bytes);
-            struct vusd_copy cp;
-
-            if (!ubuf)
-                rc = -ENOMEM;
-            else {
-                memset(&cp, 0, sizeof(cp));
-                cp.cookie = f.cookie;
-                cp.len = (uint32_t)bytes;
-                cp.buf = (uint64_t)(uintptr_t)ubuf;
-
-                if (f.op == VUSD_OP_READ)
-                    memcpy(ubuf, st->backing + (size_t)f.sector * SECTOR, bytes);
-
-                if (ioctl(fd, VUSD_IOC_COPY, &cp) < 0)
-                    rc = -EIO;
-                else if (f.op == VUSD_OP_WRITE)
-                    memcpy(st->backing + (size_t)f.sector * SECTOR, ubuf, bytes);
-                free(ubuf);
-            }
+            goto complete;
         }
+        bytes = (size_t)f.nr_sectors * VUSD_SECTOR_SIZE;
+        ubuf = calloc(1, bytes);
+        if (!ubuf) {
+            rc = -ENOMEM;
+            goto complete;
+        }
+        memset(&cp, 0, sizeof(cp));
+        cp.cookie = f.cookie;
+        cp.len = (uint32_t)bytes;
+        cp.buf = (uint64_t)(uintptr_t)ubuf;
 
+        if (f.op == VUSD_OP_READ) {
+            rc = card->io(card->ctx, CARD_OP_READ, f.sector, f.nr_sectors, ubuf);
+            if (rc == 0 && ioctl(fd, VUSD_IOC_COPY, &cp) < 0)
+                rc = -EIO;
+        } else {
+            if (ioctl(fd, VUSD_IOC_COPY, &cp) < 0)
+                rc = -EIO;
+            else
+                rc = card->io(card->ctx, CARD_OP_WRITE, f.sector, f.nr_sectors, ubuf);
+        }
+        free(ubuf);
+
+complete:
         c.cookie = f.cookie;
         c.result = rc;
         if (ioctl(fd, VUSD_IOC_COMPLETE, &c) < 0) {
@@ -181,6 +178,7 @@ int main(int argc, char **argv)
 
     close(fd);
     for (i = 0; i < VUSD_MAX_DISKS; i++)
-        free(slots[i].backing);
+        if (slot_cards[i])
+            slot_cards[i]->destroy(slot_cards[i]->ctx);
     return 0;
 }

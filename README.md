@@ -15,7 +15,12 @@ USB 传输（libusb、厂商自定义 0xFF 接口、读卡器 CMD 映射）在�
 │   ├── vusd_main.c       内核模块：/dev/vusd + /dev/vusd0..7 块设备
 │   └── uapi/vusd_uapi.h  用户态/内核态 ABI
 ├── controls/
-│   └── vusdd.c           用户态守护进程：FETCH → 做 IO → COMPLETE
+│   ├── card.h            卡后端接口（struct card_ops）
+│   ├── card_ram.c        RAM 后备存储（0.1 用）
+│   └── vusdd.c           用户态守护进程：FETCH → card->io → COPY → COMPLETE
+├── test/
+│   ├── verify.c          O_DIRECT 写读往返校验
+│   └── ...
 └── build/                编译产物
 ```
 
