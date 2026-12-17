@@ -112,3 +112,16 @@ lsblk                                    # 期望：没有对应 /dev/sdX
 
 绕开企业外设管控可能违反所在单位的合规要求。建议先向 IT/安全确认，或请管理员在飞连外设
 白名单里加入该设备（VID/PID/序列号即可）。
+
+## 0.2 规划（USB 传输层）
+
+0.1 已把“卡后端”抽象成 `controls/card.h` 的 `struct card_ops`：
+`vusdd` 只调 `card->io(ctx, op, sector, nr_sectors, buf)`，RAM 版在
+`controls/card_ram.c`。0.2 只需新增 `controls/card_usb.c`，实现同一接口：
+
+- 用 libusb 打开读卡器（**厂商自定义 0xFF 接口**，不是 usb-storage）
+- 通过 bulk 端点发卡命令：UHS 卡用 CMD18/CMD25（多块读/写），
+  单块写会被写保护，必须多块
+- `VUSD_IOC_COPY` / 内核模块都不用改
+
+依赖：`libusb-1.0`（开发包 `libusb-1.0-0-dev`，本机尚未安装）。
