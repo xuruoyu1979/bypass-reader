@@ -82,5 +82,21 @@ bulk OUT 里由主机连续发出。
 - USB 全速 bulk 上限 ~1.216 MB/s（理论）；设备端实测约 0.75–1.15 MB/s
 - microSD SPI 20MHz：读 ~1.8 MB/s、写 ~1.0–1.4 MB/s
 - microSD SD 1-bit 40MHz：读 ~4.85 MB/s、写 ~2.2–2.6 MB/s（同引脚可切）
-- 因此 SD 侧 1-bit 就足够喂饱 USB；瓶颈是 USB 全速，不是卡。
+- 因此 SD 侧 1-bit 就足够喂满 USB；瓶颈是 USB 全速，不是卡。
 - 固件需要 1-bit SD 时，先确保卡从未被 SPI 模式初始化过（否则断电重插）。
+
+## 文件系统：块设备层面无关
+
+主机端看到的是普通块设备（`/dev/vusd0`），SD 卡上是什么文件系统由**卡本身**
+决定，和 `vusd` / 协议无关——主机内核挂载它、读写的扇区原样转发：
+
+- **FAT32**：`mkfs.vfat -F 32 /dev/vusd0` → `mount -t vfat`（已验证：写文件、
+  建目录、128 KB 随机文件、卸载重挂 MD5 不变）
+- **FAT16**：`mkfs.vfat -F 16`（已验证）
+- **exFAT**：`mkfs.exfat` → `mount -t exfat`（已验证：写文件、建目录、64 KB
+  随机文件、卸载重挂 MD5 不变）
+- ext4 也能用（`mkfs.ext4`），只是 Windows/相机等设备更认 FAT 系列。
+
+注意：**卡在嵌入式设备（相机、Switch 等）上已经格式化好的 FAT/exFAT，
+插到 Cardputer 上由固件原样转发扇区即可，不需要在主机上重新 mkfs**。
+固件侧只要按 512 字节扇区读/写卡，不要自己解释文件系统。
